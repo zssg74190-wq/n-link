@@ -11,36 +11,48 @@ BAUD_RATE = 115200
 CONF = 0.4
 IMG_SIZE = 320
 BUFFER_SIZE = 5
-MIN_AREA = 0.03
-MAX_AREA = 0.6
+MIN_AREA_FRAC = 0.03
+MAX_AREA_FRAC = 0.60
 KP, KI, KD = 0.6, 0.08, 0.15
+OUT_LIM = 180
+INT_LIM = 400
+D_LP = 0.7
 SEND_INTERVAL = 0.05
 
-class PID:
-    def __init__(self, kp, ki, kd):
-        self.kp, self.ki, self.kd = kp, ki, kd
-        self.prev = 0.0
-        self.integral = 0.0
-        self.t = time.time()
 
-    def update(self, e):
-        now = time.time()
-        dt = max(now - self.t, 0.01)
-        self.t = now
-        self.integral += e * dt
-        d = (e - self.prev) / dt
-        self.prev = e
-        return int(np.clip(self.kp * e + self.ki * self.integral + self.kd * d, -180, 180))
+class PID:
+    def __init__(self, kp, ki, kd, out_lim=OUT_LIM, int_lim=INT_LIM, d_lp=D_LP):
+        self.kp, self.ki, self.kd = kp, ki, kd
+        self.out_lim = out_lim
+        self.int_lim = int_lim
+        self.d_lp = d_lp
+        self.reset()
 
     def reset(self):
-        self.prev = 0.0
         self.integral = 0.0
+        self.prev_meas = 0.0
+        self.d_filt = 0.0
+        self.t = time.time()
+
+    def update(self, error, measurement):
+        now = time.time()
+        dt = max(now - self.t, 0.005)
+        self.t = now
+        self.integral = np.clip(self.integral + error * dt, -self.int_lim, self.int_lim)
+        d_raw = (self.prev_meas - measurement) / dt
+        self.d_filt = self.d_lp * self.d_filt + (1 - self.d_lp) * d_raw
+        self.prev_meas = measurement
+        out = self.kp * error + self.ki * self.integral + self.kd * self.d_filt
+        if out > self.out_lim or out < -self.out_lim:
+            self.integral -= error * dt
+        return int(np.clip(out, -self.out_lim, self.out_lim))
+
 
 def find_camera():
     for i in range(5):
         cap = cv2.VideoCapture(i)
         if cap.isOpened():
-            ret, frame = cap.read()
+            ret, _ = cap.read()
             if ret:
                 w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
                 h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -49,6 +61,7 @@ def find_camera():
                 return i
             cap.release()
     return 0
+
 
 model = YOLO('yolov8n.pt')
 cam_idx = find_camera()
@@ -70,6 +83,7 @@ pid_x = PID(KP, KI, KD)
 pid_y = PID(KP, KI, KD)
 last_send = 0
 
+
 def reticle(frame, cx, cy, color):
     d, t = 20, 1
     for sx, sy in [(-1, -1), (1, -1), (-1, 1), (1, 1)]:
@@ -77,6 +91,7 @@ def reticle(frame, cx, cy, color):
         cv2.line(frame, (x, y), (x - sx * 10, y), color, t)
         cv2.line(frame, (x, y), (x, y - sy * 10), color, t)
     cv2.circle(frame, (cx, cy), 2, color, -1)
+
 
 while True:
     ret, frame = cap.read()
@@ -95,7 +110,7 @@ while True:
                 continue
             x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
             a = (x2 - x1) * (y2 - y1)
-            if MIN_AREA < a / fa < MAX_AREA and a > best_area:
+            if MIN_AREA_FRAC < a / fa < MAX_AREA_FRAC and a > best_area:
                 best_area = a
                 best = (x1, y1, x2, y2)
 
@@ -106,14 +121,16 @@ while True:
         if len(buffer) >= BUFFER_SIZE:
             tx = int(median(p[0] for p in buffer))
             ty = int(median(p[1] for p in buffer))
+
         color = (0, 0, 255) if locked else (0, 255, 0)
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2 if locked else 1)
         cv2.drawMarker(frame, (tx, ty), color, cv2.MARKER_CROSS, 15, 1)
+
         if locked:
             cv2.putText(frame, "LOCKED", (x1, y1 - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
             if arduino and arduino.is_open and time.time() - last_send >= SEND_INTERVAL:
-                cmd_x = pid_x.update(tx - cx)
-                cmd_y = pid_y.update(ty - cy)
+                cmd_x = pid_x.update(tx - cx, tx)
+                cmd_y = pid_y.update(ty - cy, ty)
                 arduino.write(f"{cmd_x} {cmd_y}\n".encode())
                 arduino.flush()
                 last_send = time.time()
